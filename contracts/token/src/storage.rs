@@ -202,17 +202,31 @@ pub fn get_version(env: &Env) -> (u32, u32, u32) {
 }
 
 /// SEC-013: Returns the active [`StakeRecord`] for `staker`, if any.
+///
+/// The entry lives in persistent storage and its TTL is bumped on every read
+/// so that long-lived locks do not expire while still active.
 pub fn get_stake_record(env: &Env, staker: &Address) -> Option<StakeRecord> {
-    env.storage()
-        .persistent()
-        .get(&TokenDataKey::StakeRecord(staker.clone()))
+    let key = TokenDataKey::StakeRecord(staker.clone());
+    let record = env.storage().persistent().get(&key);
+    if record.is_some() {
+        env.storage().persistent().extend_ttl(
+            &key,
+            BALANCE_TTL_THRESHOLD,
+            BALANCE_TTL_EXTEND_TO,
+        );
+    }
+    record
 }
 
 /// SEC-013: Writes (or overwrites) the [`StakeRecord`] for `staker`.
 pub fn set_stake_record(env: &Env, staker: &Address, record: &StakeRecord) {
-    env.storage()
-        .persistent()
-        .set(&TokenDataKey::StakeRecord(staker.clone()), record);
+    let key = TokenDataKey::StakeRecord(staker.clone());
+    env.storage().persistent().set(&key, record);
+    env.storage().persistent().extend_ttl(
+        &key,
+        BALANCE_TTL_THRESHOLD,
+        BALANCE_TTL_EXTEND_TO,
+    );
 }
 
 /// SEC-013: Deletes the [`StakeRecord`] for `staker` (called on full unstake).

@@ -37,8 +37,11 @@
 //! Because the discriminant is part of the serialised key, these can never
 //! collide even when called with identical arguments.
 
-use crate::types::{ContractError, ContractState, DataKey, PendingMultisigAction, Proposal, ProposalTemplate, VoteRecord};
-use soroban_sdk::{Address, Env, Vec};
+use crate::types::{
+    ContractError, ContractState, DataKey, PendingMultisigAction, Proposal, ProposalTemplate,
+    VoteRecord, VotingTokenConfig,
+};
+use soroban_sdk::{Address, Env, String, Vec};
 
 // =============================================================================
 // TTL Constants (Issue #43)
@@ -508,7 +511,7 @@ pub fn decrement_active_proposals(env: &Env) {
 }
 
 // ---------------------------------------------------------------------------
-// Proposal template storage (issue #324)
+// Proposal template storage (issue #324, completed for #686)
 // ---------------------------------------------------------------------------
 
 /// Maximum byte length of a template ID string.
@@ -563,6 +566,56 @@ pub fn remove_template(env: &Env, template_id: &String) -> bool {
     existed
 }
 
+/// Returns the list of registered template IDs.
+///
+/// The index is maintained by [`register_template_id`] and
+/// [`unregister_template_id`]; callers that mutate templates should keep the
+/// index in sync.  Returns an empty vector if no templates have been
+/// registered.
+pub fn list_template_ids(env: &Env) -> Vec<String> {
+    env.storage()
+        .instance()
+        .get(&DataKey::TemplateIds)
+        .unwrap_or_else(|| Vec::new(env))
+}
+
+/// Adds `template_id` to the template ID index if it is not already present.
+pub fn register_template_id(env: &Env, template_id: &String) {
+    let mut ids = list_template_ids(env);
+    if !ids.contains(template_id) {
+        ids.push_back(template_id.clone());
+        env.storage().instance().set(&DataKey::TemplateIds, &ids);
+    }
+}
+
+/// Removes `template_id` from the template ID index if present.
+pub fn unregister_template_id(env: &Env, template_id: &String) {
+    let ids = list_template_ids(env);
+    let mut updated = Vec::new(env);
+    for id in ids.iter() {
+        if &id != template_id {
+            updated.push_back(id);
+        }
+    }
+    env.storage().instance().set(&DataKey::TemplateIds, &updated);
+}
+
+/// Enumerates all registered proposal templates.
+///
+/// Loads each template referenced by the template ID index.  Any index entry
+/// whose template record is missing is skipped rather than failing the whole
+/// listing, so a stale index entry cannot brick the listing.
+pub fn list_templates(env: &Env) -> Vec<ProposalTemplate> {
+    let ids = list_template_ids(env);
+    let mut templates = Vec::new(env);
+    for id in ids.iter() {
+        if let Ok(template) = load_template(env, &id) {
+            templates.push_back(template);
+        }
+    }
+    templates
+}
+
 /// Stores the minimum quorum floor (in basis points) in instance storage.
 /// `10` BPS = 0.1 % of total supply.
 pub fn set_min_quorum_bps(env: &Env, bps: u32) {
@@ -576,4 +629,141 @@ pub fn get_min_quorum_bps(env: &Env) -> u32 {
         .instance()
         .get(&DataKey::MinQuorumBps)
         .unwrap_or(10)
+}
+
+// ---------------------------------------------------------------------------
+// Multi-asset voting storage (issue #684, ADR-005 follow-up)
+// ---------------------------------------------------------------------------
+//
+// Multi-asset voting is gated behind a feature flag so the single-token path
+// remains the default.  When the flag is disabled, `get_voting_token` /
+// `set_voting_token` are the only token configuration consulted.
+//
+// When enabled, the contract maintains:
+//   - a list of registered `VotingTokenConfig` entries (token address +
+//     weight in basis points), stored in instance storage under
+//     `DataKey::VotingTokens`;
+//   - a per-token weight lookup keyed by token address, stored in persistent
+//     storage under `DataKey::TokenWeight(token)`.
+//
+// The two representations are kept in sync by `set_token_weight` and
+// `register_voting_token`.
+
+/// Returns `true` if multi-asset voting is enabled.
+///
+/// Defaults to `false` so the single-token path remains the default.
+pub fn is_multi_asset_enabled(env: &Env) -> bool {
+    env.storage()
+        .instance()
+        .get(&DataKey::MultiAssetEnabled)
+        .unwrap_or(false)
+}
+
+/// Enables or disables multi-asset voting.
+pub fn set_multi_asset_enabled(env: &Env, enabled: bool) {
+    env.storage()
+        .instance()
+        .set(&DataKey::MultiAssetEnabled, &enabled);
+}
+
+/// Returns the list of registered voting token configurations.
+///
+/// Returns an empty vector if no tokens have been registered.
+pub fn get_voting_tokens(env: &Env) -> Vec<VotingTokenConfig> {
+    env.storage()
+        .instance()
+        .get(&DataKey::VotingTokens)
+        .unwrap_or_else(|| Vec::new(env))
+}
+
+/// Replaces the registered voting token configuration list.
+pub fn set_voting_tokens(env: &Env, tokens: &Vec<VotingTokenConfig>) {
+    env.storage().instance().set(&DataKey::VotingTokens, tokens);
+}
+
+/// Registers a voting token configuration, replacing any existing entry for
+/// the same token address.
+///
+/// Also updates the per-token weight lookup so `get_token_weight` reflects the
+/// new weight immediately.
+pub fn register_voting_token(env: &Env, config: &VotingTokenConfig) {
+    let existing = get_voting_tokens(env);
+    let mut updated = Vec::new(env);
+    let mut replaced = false;
+    for entry in existing.iter() {
+        if entry.token == config.token {
+            updated.push_back(config.clone());
+            replaced = true;
+        } else {
+            updated.push_back(entry);
+        }
+    }
+    if !replaced {
+        updated.push_back(config.clone());
+    }
+    env.storage()
+        .instance()
+        .set(&DataKey::VotingTokens, &updated);
+    set_token_weight(env, &config.token, config.weight);
+}
+
+/// Removes a voting token configuration by token address.
+///
+/// Returns `true` if an entry was removed, `false` if the token was not
+/// registered.  Also clears the per-token weight lookup.
+pub fn remove_voting_token(env: &Env, token: &Address) -> bool {
+    let existing = get_voting_tokens(env);
+    let mut updated = Vec::new(env);
+    let mut removed = false;
+    for entry in existing.iter() {
+        if &entry.token == token {
+            removed = true;
+        } else {
+            updated.push_back(entry);
+        }
+    }
+    if removed {
+        env.storage()
+            .instance()
+            .set(&DataKey::VotingTokens, &updated);
+        env.storage()
+            .persistent()
+            .remove(&DataKey::TokenWeight(token.clone()));
+    }
+    removed
+}
+
+/// Returns the configured weight (in basis points) for `token`, or `None` if
+/// the token has no registered weight.
+pub fn get_token_weight(env: &Env, token: &Address) -> Option<u32> {
+    env.storage()
+        .persistent()
+        .get(&DataKey::TokenWeight(token.clone()))
+}
+
+/// Stores the weight (in basis points) for `token`.
+pub fn set_token_weight(env: &Env, token: &Address, weight: u32) {
+    let key = DataKey::TokenWeight(token.clone());
+    env.storage().persistent().set(&key, &weight);
+    env.storage()
+        .persistent()
+        .extend_ttl(&key, TTL_MIN_LEDGERS, TTL_MAX_LEDGERS);
+}
+
+/// Returns the weight for `token`, defaulting to `0` if unregistered.
+pub fn get_token_weight_or_default(env: &Env, token: &Address) -> u32 {
+    get_token_weight(env, token).unwrap_or(0)
+}
+
+/// Returns the total weight across all registered voting tokens.
+///
+/// Used to validate that weights sum to the expected total (typically 10,000
+/// basis points = 100 %).
+pub fn total_token_weight(env: &Env) -> u32 {
+    let tokens = get_voting_tokens(env);
+    let mut total: u32 = 0;
+    for entry in tokens.iter() {
+        total = total.saturating_add(entry.weight);
+    }
+    total
 }

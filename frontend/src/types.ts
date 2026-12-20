@@ -72,3 +72,89 @@ export interface Proposal {
   totalWeight: number;
   votes: VoteRecord[];
 }
+
+/**
+ * Stable identifier for a voter badge. Badge definitions (name, description,
+ * icon, criteria) live in `frontend/src/badges.ts` and are documented in
+ * `docs/leaderboard-badges.md`.
+ */
+export type BadgeId =
+  | 'top-1-percent'
+  | 'top-10-percent'
+  | 'most-active'
+  | 'streak-7'
+  | 'streak-30'
+  | 'first-vote'
+  | 'proposal-maker'
+  | 'delegate';
+
+/**
+ * A badge awarded to a voter. `earnedAt` is an ISO-8601 timestamp; it may be
+ * absent for badges that are derived from current standing (e.g. tier badges).
+ */
+export interface Badge {
+  id: BadgeId;
+  /** Human-readable badge name, e.g. "Top 1%". */
+  name: string;
+  /** Short description of what the badge represents. */
+  description: string;
+  /** Emoji or icon key used by the UI. */
+  icon: string;
+  /** ISO-8601 timestamp when the badge was earned, if applicable. */
+  earnedAt?: string | null;
+}
+
+/**
+ * Leaderboard tier derived from a voter's rank and participation.
+ * Ordered from highest to lowest standing.
+ */
+export type VoterTier = 'diamond' | 'gold' | 'silver' | 'bronze';
+
+/** A single entry on the voter leaderboard. */
+export interface LeaderboardEntry {
+  /** 1-based rank on the leaderboard. */
+  rank: number;
+  address: string;
+  /** Optional display name / alias for the voter. */
+  displayName?: string | null;
+  /** Total vote weight accumulated across all proposals. */
+  totalWeight: number;
+  /** Number of proposals the voter has participated in. */
+  votesCast: number;
+  /** Current consecutive-participation streak, in days. */
+  participationStreak: number;
+  tier: VoterTier;
+  badges: Badge[];
+}
+
+/** A single historical vote made by a voter, for the profile page. */
+export interface VoterHistoryEntry {
+  proposalId: string;
+  proposalTitle: string;
+  type: VoteRecord['type'];
+  weight: number;
+  votedAt: string;
+  /** Final state of the proposal at the time of viewing, if known. */
+  proposalState?: ProposalState;
+}
+
+/** Full voter profile shown on the voter profile page. */
+export interface VoterProfile {
+  address: string;
+  displayName?: string | null;
+  /** 1-based leaderboard rank, if the voter is ranked. */
+  rank?: number | null;
+  tier: VoterTier;
+  totalWeight: number;
+  votesCast: number;
+  /** Current consecutive-participation streak, in days. */
+  participationStreak: number;
+  /** Longest participation streak ever achieved, in days. */
+  longestStreak: number;
+  /** ISO-8601 timestamp of the voter's first recorded vote. */
+  firstVotedAt?: string | null;
+  /** ISO-8601 timestamp of the voter's most recent vote. */
+  lastVotedAt?: string | null;
+  badges: Badge[];
+  history: VoterHistoryEntry[];
+}
