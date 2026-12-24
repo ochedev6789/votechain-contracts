@@ -49,6 +49,7 @@ A review with no material changes still requires a CHANGELOG entry stating that 
 |-------|-------------|--------------|
 | Admin | Privileged | Execute/cancel proposals, update quorum, mint/burn tokens |
 | Token holder | Unprivileged | Create proposals, cast votes |
+| Relayer / gasless voting | Untrusted (transport only) | Submit a voter-signed vote payload on the voter's behalf; pays transaction fees |
 | Anyone | Untrusted | Call `finalise`, `get_proposal`, `has_voted`, `proposal_count` |
 | Soroban runtime | Trusted | Enforces auth, atomicity, storage isolation |
 | Token contract | Trusted (deployed by admin) | Returns balances used as vote weight |
@@ -88,10 +89,13 @@ Goal: manipulate proposal outcomes, drain balances, or disrupt governance withou
 **T5 — Compromised token contract**
 Goal: return inflated balances to favoured voters, enabling vote weight manipulation.
 
-**T6 — Malicious widget host**
+**T6 — Malicious or compromised relayer**
+Goal: submit a vote on a voter's behalf that the voter did not authorise, or alter the voter address, proposal id, or vote choice while relaying a signed payload.
+
+**T7 — Malicious widget host**
 Goal: trick a user into signing a vote or transaction they did not intend, or misrepresent proposal state shown in the widget.
 
-**T7 — Malicious or compromised SDK package**
+**T8 — Malicious or compromised SDK package**
 Goal: exfiltrate signing material, redirect transactions to a malicious contract, or submit votes on behalf of integrators.
 
 ---
@@ -138,7 +142,20 @@ Goal: exfiltrate signing material, redirect transactions to a malicious contract
 |--------|-----------|---------------|
 | Return inflated balance for a voter | No mitigation — governance contract trusts the configured token | **High** — admin must deploy a trustworthy token |
 
-### T6 — Malicious widget host
+### T6 — Malicious or compromised relayer
+
+| Threat | Mitigation | Residual risk |
+|--------|-----------|---------------|
+| Submit a vote the voter never authorised | Relayer must present a payload signed by the voter; contract verifies the signature on-chain before recording the vote | None — unsigned or forged payloads are rejected |
+| Change the vote choice (yes/no) while relaying | Vote choice is part of the signed payload; any modification invalidates the signature | None |
+| Substitute a different voter address | Voter address is part of the signed payload and is the address checked by `require_auth`/signature verification | None |
+| Replay a previously signed payload | Payload includes a nonce and an expiry timestamp; nonce is consumed on first use and expired payloads are rejected | Low — nonce/expiry state adds storage; voter must not pre-sign payloads they do not intend to submit |
+| Vote twice via relayer and direct call | `has_voted` guard + `mark_voted` before `save_proposal` apply identically to relayed votes | None |
+| Relayer censors or delays a signed payload | Relayer is untrusted transport; voter can submit the same signed payload directly or via another relayer | Low — liveness depends on at least one honest submission path |
+| Relayer front-runs to learn vote choice before submission | Vote choice is visible in the signed payload once broadcast; no confidentiality is claimed | Accepted — votes are public on-chain anyway |
+| Relayer drains funds via fee abuse | Relayer pays its own fees; the voter's account is never debited by the relayer path | None |
+
+### T7 — Malicious widget host
 
 | Threat | Mitigation | Residual risk |
 |--------|-----------|---------------|
@@ -147,7 +164,7 @@ Goal: exfiltrate signing material, redirect transactions to a malicious contract
 | Clickjacking / UI redress over the widget | Widget should be embedded via iframe with appropriate framing restrictions; host pages are untrusted | **Low** — depends on integrator configuration |
 | Widget submits a vote for a different proposal than displayed | Transaction arguments are built from the proposal ID rendered in the widget; wallet shows the actual contract call | **Low** — user must review wallet confirmation |
 
-### T7 — Malicious or compromised SDK package
+### T8 — Malicious or compromised SDK package
 
 | Threat | Mitigation | Residual risk |
 |--------|-----------|---------------|
@@ -176,4 +193,5 @@ Goal: exfiltrate signing material, redirect transactions to a malicious contract
 3. **Initialisation safety** — contract can only be initialised once; admin and token addresses are immutable after init.
 4. **Arithmetic safety** — all tally arithmetic uses `checked_add`; overflow returns a contract error rather than panicking.
 5. **Finalisation correctness** — pass condition (`total >= quorum && yes > no`) is evaluated atomically at finalisation time.
-6. **Off-chain client safety** — the widget and SDK never handle private keys or seeds; all signing is performed by the user's wallet, and contract calls are visible in the wallet confirmation prompt.
+6. **Relayer non-custodial** — a relayer can only submit a vote that the voter has signed (including voter address, proposal id, choice, nonce, and expiry); it cannot alter the vote, substitute the voter, or replay a payload.
+7. **Off-chain client safety** — the widget and SDK never handle private keys or seeds; all signing is performed by the user's wallet, and contract calls are visible in the wallet confirmation prompt.

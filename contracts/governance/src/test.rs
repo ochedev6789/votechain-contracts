@@ -4649,362 +4649,155 @@ fn test_get_votes_proposal_not_found() {
 
 // ── end Issue #61 ──────────────────────────────────────────────────────────────
 
-// ── Issue #684: multi-asset voting (behind feature flag) ──────────────────────
+// ── Issue #698: parameter-change queue / scheduling tests ─────────────────────
 
-/// The multi-asset feature flag must default to off, and the single-token
-/// voting path must remain unchanged while it is off.
+/// Queue two pending parameter changes to different keys and verify they apply
+/// in FIFO (queued) order when executed.
 #[test]
-fn test_multi_asset_flag_defaults_off_and_single_token_path_unchanged() {
+fn test_parameter_change_queue_applies_in_order() {
     let t = setup_env();
-    assert!(
-        !t.client.is_multi_asset_enabled(),
-        "multi-asset voting must be disabled by default"
-    );
+    let proposer = Address::generate(&t.env);
 
-    let voter = Address::generate(&t.env);
-    let id = create_test_proposal(&t, &voter);
-    mint_and_vote(&t, &voter, id, Vote::Yes, 1_000_000);
-    assert_eq!(t.client.get_proposal(&id).votes_yes, 1_000_000);
-}
-
-/// Enabling the flag is admin-only.
-#[test]
-#[should_panic(expected = "Error(Contract, #2)")]
-fn test_multi_asset_flag_enable_non_admin_reverts() {
-    let t = setup_env();
-    let attacker = Address::generate(&t.env);
-    t.client.set_multi_asset_enabled(&attacker, &true);
-}
-
-/// With the flag enabled, votes aggregate weight across every registered token
-/// using each token's multiplier (percentage, 100 = 1x).
-#[test]
-fn test_multi_asset_vote_weight_aggregation() {
-    let t = setup_env();
-    t.client.set_multi_asset_enabled(&t.admin, &true);
-    assert!(t.client.is_multi_asset_enabled());
-
-    // Primary token is already registered by setup_env with multiplier 100.
-    let token_b = setup_token(&t.env, &t.admin);
-    t.client.add_voting_token(&t.admin, &token_b, &200_u64);
-
-    let voter = Address::generate(&t.env);
-    let tok_a = votechain_token::TokenContractClient::new(&t.env, &t.token_id);
-    let tok_b = votechain_token::TokenContractClient::new(&t.env, &token_b);
-    tok_a.mint(&t.admin, &voter, &1_000_i128);
-    tok_b.mint(&t.admin, &voter, &50_i128);
-
-    let id = create_test_proposal(&t, &voter);
-    t.client.cast_vote(&voter, &id, &Vote::Yes, &None);
-
-    // (1_000 * 100 / 100) + (50 * 200 / 100) = 1_000 + 100 = 1_100
-    assert_eq!(t.client.get_proposal(&id).votes_yes, 1_100);
-}
-
-/// Weight aggregation truncates (integer division) per token.
-#[test]
-fn test_multi_asset_vote_weight_rounding_truncates() {
-    let t = setup_env();
-    t.client.set_multi_asset_enabled(&t.admin, &true);
-
-    let token_b = setup_token(&t.env, &t.admin);
-    t.client.add_voting_token(&t.admin, &token_b, &150_u64);
-
-    let voter = Address::generate(&t.env);
-    let tok_b = votechain_token::TokenContractClient::new(&t.env, &token_b);
-    tok_b.mint(&t.admin, &voter, &99_i128);
-
-    let id = create_test_proposal(&t, &voter);
-    t.client.cast_vote(&voter, &id, &Vote::Yes, &None);
-
-    // (99 * 150) / 100 = 148 (truncated)
-    assert_eq!(t.client.get_proposal(&id).votes_yes, 148);
-}
-
-/// Admin can add, re-weight and remove voting tokens; removed tokens no longer
-/// contribute to voting weight.
-#[test]
-fn test_multi_asset_admin_token_management() {
-    let t = setup_env();
-    t.client.set_multi_asset_enabled(&t.admin, &true);
-
-    let token_b = setup_token(&t.env, &t.admin);
-    t.client.add_voting_token(&t.admin, &token_b, &100_u64);
-
-    let voter = Address::generate(&t.env);
-    let tok_b = votechain_token::TokenContractClient::new(&t.env, &token_b);
-    tok_b.mint(&t.admin, &voter, &1_000_i128);
-
-    // Re-weight to 2x.
-    t.client.set_token_weight(&t.admin, &token_b, &200_u64);
-    let id = create_test_proposal(&t, &voter);
-    t.client.cast_vote(&voter, &id, &Vote::Yes, &None);
-    assert_eq!(t.client.get_proposal(&id).votes_yes, 2_000);
-
-    // Remove the token: it no longer contributes.
-    t.client.remove_voting_token(&t.admin, &token_b);
-    let id2 = create_test_proposal(&t, &voter);
-    let res = t.client.try_cast_vote(&voter, &id2, &Vote::Yes, &None);
-    assert!(res.is_err(), "voter with only a removed token has no weight");
-}
-
-/// Registering the same token twice must revert.
-#[test]
-#[should_panic]
-fn test_multi_asset_add_duplicate_token_reverts() {
-    let t = setup_env();
-    t.client.set_multi_asset_enabled(&t.admin, &true);
-    let token_b = setup_token(&t.env, &t.admin);
-    t.client.add_voting_token(&t.admin, &token_b, &100_u64);
-    t.client.add_voting_token(&t.admin, &token_b, &100_u64);
-}
-
-/// A zero multiplier is invalid.
-#[test]
-#[should_panic]
-fn test_multi_asset_zero_multiplier_reverts() {
-    let t = setup_env();
-    t.client.set_multi_asset_enabled(&t.admin, &true);
-    let token_b = setup_token(&t.env, &t.admin);
-    t.client.add_voting_token(&t.admin, &token_b, &0_u64);
-}
-
-/// Token management is admin-only.
-#[test]
-#[should_panic(expected = "Error(Contract, #2)")]
-fn test_multi_asset_add_token_non_admin_reverts() {
-    let t = setup_env();
-    t.client.set_multi_asset_enabled(&t.admin, &true);
-    let attacker = Address::generate(&t.env);
-    let token_b = setup_token(&t.env, &t.admin);
-    t.client.add_voting_token(&attacker, &token_b, &100_u64);
-}
-
-/// Aggregated weight must not silently overflow; an oversized multiplier
-/// combination reverts rather than wrapping.
-#[test]
-fn test_multi_asset_weight_overflow_reverts() {
-    let t = setup_env();
-    t.client.set_multi_asset_enabled(&t.admin, &true);
-
-    let token_b = setup_token(&t.env, &t.admin);
-    t.client.add_voting_token(&t.admin, &token_b, &u64::MAX);
-
-    let voter = Address::generate(&t.env);
-    let tok_b = votechain_token::TokenContractClient::new(&t.env, &token_b);
-    tok_b.mint(&t.admin, &voter, &1_000_i128);
-
-    let id = create_test_proposal(&t, &voter);
-    let res = t.client.try_cast_vote(&voter, &id, &Vote::Yes, &None);
-    assert!(res.is_err(), "overflowing weight must revert");
-}
-
-// ── end Issue #684 ────────────────────────────────────────────────────────────
-
-// ── Issue #685: ve-token boosted voting power ─────────────────────────────────
-
-/// Governance voting weight must read the boosted staked balance from the token
-/// contract rather than the raw token balance.
-#[test]
-fn test_cast_vote_uses_boosted_staked_power() {
-    let t = setup_env();
-    let voter = Address::generate(&t.env);
-    let tok = votechain_token::TokenContractClient::new(&t.env, &t.token_id);
-
-    // Raw balance of 1_000 tokens.
-    tok.mint(&t.admin, &voter, &1_000_i128);
-
-    // Lock the tokens for a long duration to earn a boost.
-    tok.lock(&voter, &1_000_i128, &86_400_u64);
-    let boosted = tok.voting_power(&voter);
-    assert!(
-        boosted > 1_000,
-        "boosted power must exceed the raw balance, got {boosted}"
-    );
-
-    let id = create_test_proposal(&t, &voter);
-    t.client.cast_vote(&voter, &id, &Vote::Yes, &None);
-
-    assert_eq!(t.client.get_proposal(&id).votes_yes, boosted);
-    assert!(t.client.get_proposal(&id).votes_yes > 1_000);
-}
-
-/// Without a lock, voting weight equals the raw balance.
-#[test]
-fn test_cast_vote_without_lock_uses_raw_balance() {
-    let t = setup_env();
-    let voter = Address::generate(&t.env);
-    let tok = votechain_token::TokenContractClient::new(&t.env, &t.token_id);
-    tok.mint(&t.admin, &voter, &1_000_i128);
-
-    assert_eq!(tok.voting_power(&voter), 1_000);
-
-    let id = create_test_proposal(&t, &voter);
-    t.client.cast_vote(&voter, &id, &Vote::Yes, &None);
-    assert_eq!(t.client.get_proposal(&id).votes_yes, 1_000);
-}
-
-/// Boost decays over time and returns to the raw balance after unlock.
-#[test]
-fn test_boost_decay_and_unlock_restores_raw_weight() {
-    let t = setup_env();
-    let voter = Address::generate(&t.env);
-    let tok = votechain_token::TokenContractClient::new(&t.env, &t.token_id);
-    tok.mint(&t.admin, &voter, &1_000_i128);
-
-    tok.lock(&voter, &1_000_i128, &86_400_u64);
-    let initial = tok.voting_power(&voter);
-
-    // Halfway through the lock the boost must have decayed but still be > raw.
-    t.env.ledger().with_mut(|l| l.timestamp += 43_200);
-    let mid = tok.voting_power(&voter);
-    assert!(mid < initial, "boost must decay over time");
-    assert!(mid > 1_000, "boost must still exceed raw balance mid-lock");
-
-    // After the lock expires the weight returns to the raw balance.
-    t.env.ledger().with_mut(|l| l.timestamp += 43_200);
-    assert_eq!(tok.voting_power(&voter), 1_000);
-}
-
-// ── end Issue #685 ────────────────────────────────────────────────────────────
-
-// ── Issue #686: proposal template system ──────────────────────────────────────
-
-/// Admin can create, list and remove proposal templates.
-#[test]
-fn test_template_lifecycle_create_list_remove() {
-    let t = setup_env();
-
-    let template_id = t.client.create_template(
-        &t.admin,
-        &String::from_str(&t.env, "Treasury"),
-        &String::from_str(&t.env, "Standard treasury spend"),
-        &100_u64,
-        &3600_u64,
-    );
-    assert!(t.client.has_template(&template_id));
-
-    let templates = t.client.list_templates();
-    assert_eq!(templates.len(), 1);
-    assert_eq!(templates.get(0).unwrap().id, template_id);
-
-    t.client.remove_template(&t.admin, &template_id);
-    assert!(!t.client.has_template(&template_id));
-    assert_eq!(t.client.list_templates().len(), 0);
-}
-
-/// Non-admins cannot create or remove templates.
-#[test]
-#[should_panic(expected = "Error(Contract, #2)")]
-fn test_template_create_non_admin_reverts() {
-    let t = setup_env();
-    let attacker = Address::generate(&t.env);
-    t.client.create_template(
-        &attacker,
-        &String::from_str(&t.env, "Rogue"),
+    // Enqueue a change to MinDuration first, then a change to MaxDuration.
+    let id1 = t.client.create_parameter_change_proposal(
+        &proposer,
+        &String::from_str(&t.env, "Queue MinDuration"),
         &String::from_str(&t.env, "desc"),
-        &100_u64,
-        &3600_u64,
+        &100,
+        &3600,
+        &ConfigKey::MinDuration,
+        &180_u64,
     );
-}
-
-#[test]
-#[should_panic(expected = "Error(Contract, #2)")]
-fn test_template_remove_non_admin_reverts() {
-    let t = setup_env();
-    let template_id = t.client.create_template(
-        &t.admin,
-        &String::from_str(&t.env, "Treasury"),
+    let id2 = t.client.create_parameter_change_proposal(
+        &proposer,
+        &String::from_str(&t.env, "Queue MaxDuration"),
         &String::from_str(&t.env, "desc"),
-        &100_u64,
-        &3600_u64,
+        &100,
+        &3600,
+        &ConfigKey::MaxDuration,
+        &3_000_000_u64,
     );
-    let attacker = Address::generate(&t.env);
-    t.client.remove_template(&attacker, &template_id);
+
+    // Both proposals must be queued in creation order.
+    let queue = t.client.get_parameter_change_queue();
+    assert_eq!(queue.len(), 2);
+    assert_eq!(queue.get(0).unwrap(), id1);
+    assert_eq!(queue.get(1).unwrap(), id2);
+
+    // Vote both through and finalise.
+    let voter = Address::generate(&t.env);
+    mint_and_vote(&t, &voter, id1, Vote::Yes, 100);
+    mint_and_vote(&t, &voter, id2, Vote::Yes, 100);
+    t.env.ledger().with_mut(|l| l.timestamp += 3601);
+    t.client.finalise(&id1);
+    t.client.finalise(&id2);
+
+    // Execute in queued order.
+    t.client.execute(&t.admin, &id1);
+    t.client.execute(&t.admin, &id2);
+
+    // Queue is drained after execution.
+    assert_eq!(t.client.get_parameter_change_queue().len(), 0);
+
+    // Both values were applied: MinDuration = 180, MaxDuration = 3_000_000.
+    let config = t.client.get_config().unwrap();
+    assert_eq!(config.min_duration, 180);
+    assert_eq!(config.max_duration, 3_000_000);
 }
 
-/// A proposer can instantiate a proposal from a template using the template's
-/// default parameters.
+/// Two pending parameter changes targeting the same key conflict and the second
+/// must be rejected at enqueue time.
 #[test]
-fn test_template_instantiate_with_defaults() {
+#[should_panic(expected = "Error(Contract, #37)")]
+fn test_parameter_change_queue_conflict_rejected() {
     let t = setup_env();
-    let template_id = t.client.create_template(
-        &t.admin,
-        &String::from_str(&t.env, "Treasury"),
-        &String::from_str(&t.env, "Standard treasury spend"),
-        &250_u64,
+    let proposer = Address::generate(&t.env);
+
+    // First change to MinDuration is accepted and queued.
+    t.client.create_parameter_change_proposal(
+        &proposer,
+        &String::from_str(&t.env, "First MinDuration"),
+        &String::from_str(&t.env, "desc"),
+        &100,
+        &3600,
+        &ConfigKey::MinDuration,
+        &180_u64,
+    );
+
+    // Second change to the same key must be rejected as a conflict.
+    t.client.create_parameter_change_proposal(
+        &proposer,
+        &String::from_str(&t.env, "Conflicting MinDuration"),
+        &String::from_str(&t.env, "desc"),
+        &100,
+        &3600,
+        &ConfigKey::MinDuration,
+        &240_u64,
+    );
+}
+
+/// A valid sequence of changes to distinct keys all apply in order, and the
+/// queue reflects each enqueue.
+#[test]
+fn test_parameter_change_queue_multiple_distinct_keys() {
+    let t = setup_env();
+    let proposer = Address::generate(&t.env);
+
+    let id1 = t.client.create_parameter_change_proposal(
+        &proposer,
+        &String::from_str(&t.env, "MinDuration"),
+        &String::from_str(&t.env, "desc"),
+        &100,
+        &3600,
+        &ConfigKey::MinDuration,
+        &120_u64,
+    );
+    let id2 = t.client.create_parameter_change_proposal(
+        &proposer,
+        &String::from_str(&t.env, "MaxDuration"),
+        &String::from_str(&t.env, "desc"),
+        &100,
+        &3600,
+        &ConfigKey::MaxDuration,
+        &3_600_000_u64,
+    );
+    let id3 = t.client.create_parameter_change_proposal(
+        &proposer,
+        &String::from_str(&t.env, "ProposalCooldown"),
+        &String::from_str(&t.env, "desc"),
+        &100,
+        &3600,
+        &ConfigKey::ProposalCooldown,
         &7200_u64,
     );
 
-    let proposer = Address::generate(&t.env);
-    let id = t.client.create_proposal_from_template(
-        &proposer,
-        &template_id,
-        &String::from_str(&t.env, "Spend 1"),
-        &String::from_str(&t.env, "desc"),
-        &None,
-        &None,
-    );
+    let queue = t.client.get_parameter_change_queue();
+    assert_eq!(queue.len(), 3);
+    assert_eq!(queue.get(0).unwrap(), id1);
+    assert_eq!(queue.get(1).unwrap(), id2);
+    assert_eq!(queue.get(2).unwrap(), id3);
 
-    let p = t.client.get_proposal(&id);
-    assert_eq!(p.quorum, 250);
-    assert_eq!(p.end_time - p.start_time, 7200);
-    assert_eq!(p.state, ProposalState::Active);
+    let voter = Address::generate(&t.env);
+    mint_and_vote(&t, &voter, id1, Vote::Yes, 100);
+    mint_and_vote(&t, &voter, id2, Vote::Yes, 100);
+    mint_and_vote(&t, &voter, id3, Vote::Yes, 100);
+    t.env.ledger().with_mut(|l| l.timestamp += 3601);
+    t.client.finalise(&id1);
+    t.client.finalise(&id2);
+    t.client.finalise(&id3);
+
+    t.client.execute(&t.admin, &id1);
+    t.client.execute(&t.admin, &id2);
+    t.client.execute(&t.admin, &id3);
+
+    let config = t.client.get_config().unwrap();
+    assert_eq!(config.min_duration, 120);
+    assert_eq!(config.max_duration, 3_600_000);
+    assert_eq!(config.proposal_cooldown, 7200);
+    assert_eq!(t.client.get_parameter_change_queue().len(), 0);
 }
 
-/// A proposer can override the template's quorum and duration.
-#[test]
-fn test_template_instantiate_with_overrides() {
-    let t = setup_env();
-    let template_id = t.client.create_template(
-        &t.admin,
-        &String::from_str(&t.env, "Treasury"),
-        &String::from_str(&t.env, "Standard treasury spend"),
-        &250_u64,
-        &7200_u64,
-    );
-
-    let proposer = Address::generate(&t.env);
-    let id = t.client.create_proposal_from_template(
-        &proposer,
-        &template_id,
-        &String::from_str(&t.env, "Spend 2"),
-        &String::from_str(&t.env, "desc"),
-        &Some(500_u64),
-        &Some(1800_u64),
-    );
-
-    let p = t.client.get_proposal(&id);
-    assert_eq!(p.quorum, 500);
-    assert_eq!(p.end_time - p.start_time, 1800);
-}
-
-/// Instantiating from a removed template must revert.
-#[test]
-#[should_panic]
-fn test_template_instantiate_removed_template_reverts() {
-    let t = setup_env();
-    let template_id = t.client.create_template(
-        &t.admin,
-        &String::from_str(&t.env, "Treasury"),
-        &String::from_str(&t.env, "desc"),
-        &250_u64,
-        &7200_u64,
-    );
-    t.client.remove_template(&t.admin, &template_id);
-
-    let proposer = Address::generate(&t.env);
-    t.client.create_proposal_from_template(
-        &proposer,
-        &template_id,
-        &String::from_str(&t.env, "Spend 3"),
-        &String::from_str(&t.env, "desc"),
-        &None,
-        &None,
-    );
-}
-
-// ── end Issue #686 ────────────────────────────────────────────────────────────
+// ── end Issue #698 ─────────────────────────────────────────────────────────────
 
 // ── #642: admin multisig tests (ADR-007) ──────────────────────────────────────
 

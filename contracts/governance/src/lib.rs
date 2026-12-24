@@ -46,8 +46,9 @@ mod test_migration;
 #[cfg(test)]
 mod test_string_boundaries;
 
-use soroban_sdk::{contract, contractclient, contractimpl, token, Address, BytesN, Env, String, Vec};
+use soroban_sdk::{contract, contractclient, contractimpl, token, Address, Bytes, BytesN, Env, String, Vec};
 use types::{ConfigKey, ContractConfig, ContractError, ContractState, ProposalState, ProposalType, Proposal, ProposalTemplate, TemplateProposalParams, Vote, VoteRecord};
+use types::QueuedParameterChange;
 use storage::{
     clear_delegation, clear_pending_admin, count_active_proposals, decrement_active_proposals,
     get_admin, get_admin_transfer_expiry, get_contract_state, get_delegation, get_last_proposal,
@@ -55,8 +56,9 @@ use storage::{
     get_min_quorum_bps, get_pending_admin, get_previous_wasm_hash, get_proposal_cooldown,
     get_restrict_admin_vote, get_timelock_duration, get_version, get_vote_record,
     get_voter_snapshot, get_voting_token, has_extended, has_voted, has_template,
-    increment_active_proposals, is_initialized, is_paused, load_proposal, load_template,
-    mark_extended, mark_voted, next_id, remove_template, save_proposal, save_template,
+    has_used_nonce, increment_active_proposals, is_initialized, is_paused, load_proposal,
+    load_template, mark_extended, mark_nonce_used, mark_voted, next_id, remove_template,
+    save_proposal, save_template, get_parameter_queue, set_parameter_queue,
     save_vote_record, save_voter_snapshot, set_admin, set_admin_transfer_expiry,
     set_contract_state, set_delegation, set_last_proposal, set_max_active_proposals,
     set_max_duration, set_min_duration, set_min_proposal_balance, set_min_quorum_bps,
@@ -81,6 +83,16 @@ use storage::{
 // ---------------------------------------------------------------------------
 const MAX_TITLE_LEN: u32 = 128;
 const MAX_DESC_LEN: u32 = 1024;
+/// Marker prefix identifying an on-chain description that is a pointer to a
+/// full description pinned to IPFS (issue #331 / #680). The on-chain string is
+/// `ipfs://<CID>` (or `ipfs://<CID>#<excerpt>`), which must fit within
+/// [`MAX_DESC_LEN`]. The frontend resolves the CID and renders the full text.
+const IPFS_DESC_PREFIX: &str = "ipfs://";
+/// Maximum byte length of a CID (base32 CIDv1 is 59 chars; CIDv0 is 46).
+const MAX_CID_LEN: u32 = 64;
+/// Maximum byte length of the optional plain-text excerpt appended after the
+/// CID as `ipfs://<CID>#<excerpt>`.
+const MAX_IPFS_EXCERPT_LEN: u32 = 256;
 // Maximum number of voters allowed in a single get_votes batch call.
 const MAX_BATCH_VOTERS: u32 = 50;
 // Maximum byte length of an optional off-chain comment hash (e.g. IPFS CID)
@@ -183,6 +195,51 @@ fn require_non_zero_address(env: &Env, addr: &Address) -> Result<(), ContractErr
         return Err(ContractError::InvalidAddress);
     }
     Ok(())
+}
+
+/// Returns `true` when `description` is an IPFS pointer of the form
+/// `ipfs://<CID>` or `ipfs://<CID>#<excerpt>`.
+///
+/// The pointer is validated structurally (prefix, non-empty CID within
+/// [`MAX_CID_LEN`], optional excerpt within [`MAX_IPFS_EXCERPT_LEN`]) and the
+/// whole encoded string must fit within [`MAX_DESC_LEN`]. The contract does not
+/// verify that content exists at the CID — availability is delegated to IPFS's
+/// content-addressing guarantees.
+fn is_ipfs_description(description: &String) -> bool {
+    let len = description.len();
+    if len == 0 || len > MAX_DESC_LEN {
+        return false;
+    }
+    let prefix_len = IPFS_DESC_PREFIX.len() as u32;
+    if len <= prefix_len {
+        return false;
+    }
+    let mut buf = [0u8; MAX_VALIDATE_BUF];
+    let len_usize = len as usize;
+    description.copy_into_slice(&mut buf[..len_usize]);
+    let bytes = &buf[..len_usize];
+    if &bytes[..prefix_len as usize] != IPFS_DESC_PREFIX.as_bytes() {
+        return false;
+    }
+    let rest = &bytes[prefix_len as usize..];
+    // Split optional excerpt at the first '#'.
+    let (cid, excerpt) = match rest.iter().position(|&b| b == b'#') {
+        Some(idx) => (&rest[..idx], Some(&rest[idx + 1..])),
+        None => (rest, None),
+    };
+    if cid.is_empty() || cid.len() as u32 > MAX_CID_LEN {
+        return false;
+    }
+    // CID characters: ASCII alphanumerics only (base32/base58 encodings).
+    if !cid.iter().all(|b| b.is_ascii_alphanumeric()) {
+        return false;
+    }
+    if let Some(ex) = excerpt {
+        if ex.is_empty() || ex.len() as u32 > MAX_IPFS_EXCERPT_LEN {
+            return false;
+        }
+    }
+    true
 }
 
 /// Minimal client for querying the governance token's total supply.
@@ -600,12 +657,22 @@ impl GovernanceContract {
             return Err(ContractError::InvalidTitle);
         }
         validate_string(&title, ContractError::InvalidTitle)?;
-        // Description: non-empty, max 1024 chars, printable bytes only (SEC-003)
+        // Description: non-empty, max 1024 chars, printable bytes only (SEC-003).
+        // Large descriptions are pinned to IPFS off-chain and the on-chain
+        // description carries the CID pointer (`ipfs://<CID>[#<excerpt>]`),
+        // which is validated here against the same 1024-byte limit and stored
+        // as-is so the CID is preserved on-chain (issue #680).
         let desc_len = description.len();
         if desc_len == 0 || desc_len > MAX_DESC_LEN {
             return Err(ContractError::InvalidDescription);
         }
         validate_string(&description, ContractError::InvalidDescription)?;
+        if desc_len > IPFS_DESC_PREFIX.len() as u32
+            && description.copy_into_slice_len_check(IPFS_DESC_PREFIX)
+            && !is_ipfs_description(&description)
+        {
+            return Err(ContractError::InvalidDescription);
+        }
         // Quorum: > 0
         if quorum <= 0 {
             return Err(ContractError::InvalidQuorum);
@@ -711,6 +778,69 @@ impl GovernanceContract {
         }
     }
 
+    /// Casts a vote on behalf of `voter` via a relayer (gasless voting, issue #697).
+    ///
+    /// The voter signs a canonical payload off-chain and a relayer submits it,
+    /// paying the transaction fee. The contract verifies the signature, enforces
+    /// a per-voter nonce (replay protection) and an expiry, then records the
+    /// vote exactly as [`cast_vote`] does.
+    ///
+    /// # Canonical payload
+    /// The signed message is the concatenation of:
+    /// `proposal_id (8 bytes BE) || vote tag (1 byte) || nonce (8 bytes BE) || expiry (8 bytes BE)`
+    ///
+    /// # Trust model
+    /// The relayer cannot alter the vote: any change to `proposal_id`, `vote`,
+    /// `nonce` or `expiry` invalidates the signature. The relayer only pays fees
+    /// and chooses when to submit (before `expiry`).
+    ///
+    /// # Errors
+    /// - [`ContractError::InvalidAddress`] if `voter` is the zero address.
+    /// - [`ContractError::ContractPaused`] if the contract is paused.
+    /// - [`ContractError::InvalidSignature`] if the signature does not verify.
+    /// - [`ContractError::SignatureExpired`] if `expiry` is in the past.
+    /// - [`ContractError::NonceAlreadyUsed`] if the nonce was already consumed.
+    /// - Plus all errors documented on [`cast_vote`].
+    pub fn cast_vote_relayed(
+        env: Env,
+        voter: Address,
+        proposal_id: u64,
+        vote: Vote,
+        nonce: u64,
+        expiry: u64,
+        signature: BytesN<64>,
+    ) -> Result<(), ContractError> {
+        require_non_zero_address(&env, &voter)?;
+        if is_paused(&env) {
+            return Err(ContractError::ContractPaused);
+        }
+        let now = env.ledger().timestamp();
+        if expiry <= now {
+            return Err(ContractError::SignatureExpired);
+        }
+        if has_used_nonce(&env, &voter, nonce) {
+            return Err(ContractError::NonceAlreadyUsed);
+        }
+
+        // Build the canonical payload and verify the voter's signature.
+        let mut payload = [0u8; 25];
+        payload[0..8].copy_from_slice(&proposal_id.to_be_bytes());
+        payload[8] = match vote {
+            Vote::Yes => 1,
+            Vote::No => 2,
+            Vote::Abstain => 3,
+        };
+        payload[9..17].copy_from_slice(&nonce.to_be_bytes());
+        payload[17..25].copy_from_slice(&expiry.to_be_bytes());
+        let payload_bytes = Bytes::from_slice(&env, &payload);
+        env.crypto().ed25519_verify(&voter, &payload_bytes, &signature);
+
+        // Consume the nonce before recording the vote so a replay cannot succeed.
+        mark_nonce_used(&env, &voter, nonce);
+
+        Self::record_vote(&env, voter, proposal_id, vote, None)
+    }
+
     /// Casts a vote on an active proposal.
     ///
     /// # Errors
@@ -755,7 +885,18 @@ impl GovernanceContract {
             }
         }
 
-        let proposal = load_proposal(&env, proposal_id)?;
+        Self::record_vote(&env, voter, proposal_id, vote, comment_hash)
+    }
+
+    /// Shared vote-recording logic used by [`cast_vote`] and [`cast_vote_relayed`].
+    fn record_vote(
+        env: &Env,
+        voter: Address,
+        proposal_id: u64,
+        vote: Vote,
+        comment_hash: Option<String>,
+    ) -> Result<(), ContractError> {
+        let proposal = load_proposal(env, proposal_id)?;
         if proposal.state != ProposalState::Active {
             return Err(ContractError::ProposalNotActive);
         }
@@ -767,33 +908,31 @@ impl GovernanceContract {
         if now >= proposal.end_time {
             return Err(ContractError::VotingPeriodEnded);
         }
-        if has_voted(&env, proposal_id, &voter) {
+        if has_voted(env, proposal_id, &voter) {
             return Err(ContractError::AlreadyVoted);
         }
 
         // Delegation guard: a delegator cannot vote directly while their power
         // is delegated.  They must call undelegate() first if they wish to vote.
-        if get_delegation(&env, &voter).is_some() {
+        if get_delegation(env, &voter).is_some() {
             return Err(ContractError::VotingPowerDelegated);
         }
 
-        if get_restrict_admin_vote(&env) {
-            let admin = get_admin(&env)?;
+        if get_restrict_admin_vote(env) {
+            let admin = get_admin(env)?;
             if voter == admin && proposal.proposer == admin {
                 return Err(ContractError::AdminVoteRestricted);
             }
         }
 
+        let token_client = token::Client::new(env, &get_voting_token(env)?);
         // SEC-008 / SEC-011: resolve the voter's voting weight from the
         // per-proposal snapshot.  The snapshot is written on the first vote and
         // reused on every subsequent read, so the weight used in the tally is
         // always identical to the weight persisted for this voter.  A single
         // `balance()` call is made per voter per vote (cached in `own_weight`),
         // and the returned value is validated before it is used as weight.
-        // Uses the multi-asset / ve-token boosted path when enabled, otherwise
-        // the original single-token balance path.
-        let token_client = token::Client::new(&env, &get_voting_token(&env)?);
-        let own_weight = Self::resolve_voter_weight(&env, &token_client, proposal_id, &voter)?;
+        let own_weight = Self::resolve_voter_weight(env, &token_client, proposal_id, &voter)?;
         if own_weight <= 0 {
             return Err(ContractError::NoVotingPower);
         }
@@ -838,9 +977,9 @@ impl GovernanceContract {
             }
         }
 
-        mark_voted(&env, proposal_id, &voter);
+        mark_voted(env, proposal_id, &voter);
         save_vote_record(
-            &env,
+            env,
             proposal_id,
             &voter,
             &VoteRecord {
@@ -849,10 +988,10 @@ impl GovernanceContract {
                 comment_hash: comment_hash.clone(),
             },
         );
-        save_proposal(&env, &proposal);
-        events::vote_cast(&env, proposal_id, &voter, &vote, weight, own_weight);
+        save_proposal(env, &proposal);
+        events::vote_cast(env, proposal_id, &voter, &vote, weight, own_weight);
         if let Some(hash) = comment_hash {
-            events::vote_comment_attached(&env, proposal_id, &voter, &hash);
+            events::vote_comment_attached(env, proposal_id, &voter, &hash);
         }
         Ok(())
     }
@@ -1005,6 +1144,65 @@ impl GovernanceContract {
         // ADR-007: when multisig is enabled, a single key cannot execute.
         Self::require_single_admin_allowed(&env)?;
         Self::execute_internal(&env, proposal_id)
+    }
+
+    /// Enqueues a parameter change for ordered application (issue #698).
+    ///
+    /// Rejects the change if another pending (not yet applied) entry targets the
+    /// same configuration key, preventing conflicting parameter changes.
+    fn enqueue_parameter_change(
+        env: &Env,
+        proposal_id: u64,
+        key: &ConfigKey,
+        value: u64,
+    ) -> Result<(), ContractError> {
+        let mut queue = get_parameter_queue(env);
+        for entry in queue.iter() {
+            if entry.key == *key {
+                return Err(ContractError::ConflictingParameterChange);
+            }
+        }
+        queue.push_back(QueuedParameterChange {
+            proposal_id,
+            key: key.clone(),
+            value,
+        });
+        set_parameter_queue(env, &queue);
+        Ok(())
+    }
+
+    /// Applies all queued parameter changes in FIFO order and clears the queue.
+    ///
+    /// Only the admin may call this. Changes are applied in the order they were
+    /// enqueued; if any application fails the whole call reverts.
+    ///
+    /// # Errors
+    /// - [`ContractError::InvalidAddress`] if `admin` is the zero address.
+    /// - [`ContractError::NotAdmin`] if `admin` does not match the stored admin.
+    /// - [`ContractError::ContractPaused`] if the contract is paused.
+    pub fn apply_queued_parameter_changes(
+        env: Env,
+        admin: Address,
+    ) -> Result<(), ContractError> {
+        admin.require_auth();
+        require_non_zero_address(&env, &admin)?;
+        if is_paused(&env) {
+            return Err(ContractError::ContractPaused);
+        }
+        if get_admin(&env)? != admin {
+            return Err(ContractError::NotAdmin);
+        }
+        let queue = get_parameter_queue(&env);
+        for entry in queue.iter() {
+            Self::apply_parameter_change(&env, &entry.key, entry.value)?;
+        }
+        set_parameter_queue(&env, &Vec::new(&env));
+        Ok(())
+    }
+
+    /// Returns the current pending parameter-change queue in FIFO order.
+    pub fn get_parameter_queue(env: Env) -> Vec<QueuedParameterChange> {
+        storage::get_parameter_queue(&env)
     }
 
     /// Emergency override for parameter changes. Only the admin may call this.

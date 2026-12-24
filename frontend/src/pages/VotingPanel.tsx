@@ -30,6 +30,66 @@ interface VotedSet {
   [proposalId: number]: VoteChoice;
 }
 
+/** A single rationale entry attached to a vote (comment_hash + voting power). */
+interface VoterGuideEntry {
+  comment_hash: string;
+  choice?: VoteChoice | string;
+  voting_power?: number;
+  rationale?: string;
+}
+
+/** Aggregated rationale summary for a proposal, weighted by voting power. */
+interface VoterGuideSummary {
+  proposal_id: number;
+  entries: VoterGuideEntry[];
+  total_voting_power?: number;
+  summary?: string;
+}
+
+/** Normalise a /api/proposals/:id/voter-guide response into a summary object. */
+function normaliseVoterGuide(
+  proposalId: number,
+  data: unknown
+): VoterGuideSummary {
+  const raw = (data ?? {}) as Record<string, unknown>;
+  const entriesRaw = Array.isArray(raw.entries)
+    ? raw.entries
+    : Array.isArray(raw.rationales)
+      ? raw.rationales
+      : Array.isArray(data)
+        ? data
+        : [];
+  const entries: VoterGuideEntry[] = entriesRaw
+    .filter((e): e is Record<string, unknown> => !!e && typeof e === "object")
+    .map((e) => ({
+      comment_hash: String(e.comment_hash ?? e.hash ?? ""),
+      choice: (e.choice ?? e.vote) as VoteChoice | string | undefined,
+      voting_power:
+        typeof e.voting_power === "number"
+          ? e.voting_power
+          : typeof e.weight === "number"
+            ? e.weight
+            : undefined,
+      rationale:
+        typeof e.rationale === "string"
+          ? e.rationale
+          : typeof e.text === "string"
+            ? e.text
+            : undefined,
+    }))
+    .filter((e) => e.comment_hash.length > 0 || (e.rationale ?? "").length > 0);
+
+  return {
+    proposal_id: proposalId,
+    entries,
+    total_voting_power:
+      typeof raw.total_voting_power === "number"
+        ? raw.total_voting_power
+        : entries.reduce((sum, e) => sum + (e.voting_power ?? 0), 0),
+    summary: typeof raw.summary === "string" ? raw.summary : undefined,
+  };
+}
+
 // ---------------------------------------------------------------------------
 // Freighter signing helper using SDK
 // ---------------------------------------------------------------------------
@@ -81,6 +141,68 @@ async function castVoteViaFreighter(
     proposalId: BigInt(proposalId),
     vote,
   });
+
+  return result.hash;
+}
+
+/**
+ * Delegate voting power to another address using the VoteChain SDK with Freighter.
+ * Invokes the governance contract's `set_delegation` method.
+ */
+async function setDelegationViaFreighter(
+  delegatee: string,
+  network: string
+): Promise<string> {
+  const freighter = getFreighter();
+  if (!freighter) throw new Error("Freighter extension not found.");
+
+  const rpcUrl = import.meta.env.VITE_SOROBAN_RPC_URL ?? "https://soroban-testnet.stellar.org";
+  const contractId = import.meta.env.VITE_GOVERNANCE_CONTRACT_ID;
+  if (!contractId) throw new Error("Governance contract ID not configured (VITE_GOVERNANCE_CONTRACT_ID).");
+
+  const networkPassphrase = network === "testnet" ? Networks.TESTNET : Networks.PUBLIC;
+
+  const client = new VoteChainClient({
+    rpcUrl,
+    networkPassphrase,
+    contractId,
+  });
+  const signer = new FreighterSigner(freighter);
+
+  const delegator = await signer.publicKey();
+
+  const result = await client.setDelegation(signer, {
+    delegator,
+    delegatee,
+  });
+
+  return result.hash;
+}
+
+/**
+ * Revoke an existing delegation using the VoteChain SDK with Freighter.
+ * Invokes the governance contract's `undelegate` method.
+ */
+async function undelegateViaFreighter(network: string): Promise<string> {
+  const freighter = getFreighter();
+  if (!freighter) throw new Error("Freighter extension not found.");
+
+  const rpcUrl = import.meta.env.VITE_SOROBAN_RPC_URL ?? "https://soroban-testnet.stellar.org";
+  const contractId = import.meta.env.VITE_GOVERNANCE_CONTRACT_ID;
+  if (!contractId) throw new Error("Governance contract ID not configured (VITE_GOVERNANCE_CONTRACT_ID).");
+
+  const networkPassphrase = network === "testnet" ? Networks.TESTNET : Networks.PUBLIC;
+
+  const client = new VoteChainClient({
+    rpcUrl,
+    networkPassphrase,
+    contractId,
+  });
+  const signer = new FreighterSigner(freighter);
+
+  const delegator = await signer.publicKey();
+
+  const result = await client.undelegate(signer, { delegator });
 
   return result.hash;
 }
@@ -205,21 +327,95 @@ function VoteTallies({ yes, no, abstain }: VoteTalliesProps) {
   );
 }
 
+interface VoterGuideProps {
+  guide: VoterGuideSummary | undefined;
+  loading: boolean;
+}
+
+function VoterGuide({ guide, loading }: VoterGuideProps) {
+  if (loading && !guide) {
+    return (
+      <p className="voter-guide-loading" aria-busy="true" aria-live="polite">
+        Loading voter&apos;s guide…
+      </p>
+    );
+  }
+  if (!guide || guide.entries.length === 0) {
+    return (
+      <p className="voter-guide-empty" role="status">
+        No rationale submitted yet.
+      </p>
+    );
+  }
+
+  const totalPower =
+    guide.total_voting_power ??
+    guide.entries.reduce((sum, e) => sum + (e.voting_power ?? 0), 0);
+
+  return (
+    <section
+      className="voter-guide"
+      aria-label="Voter's guide: aggregated vote rationale"
+    >
+      <h4 className="voter-guide-title">Voter&apos;s Guide</h4>
+      {guide.summary && (
+        <p className="voter-guide-summary">{sanitizeText(guide.summary)}</p>
+      )}
+      <ul className="voter-guide-list" role="list">
+        {guide.entries.map((entry, idx) => {
+          const power = entry.voting_power ?? 0;
+          const share = totalPower > 0 ? (power / totalPower) * 100 : 0;
+          return (
+            <li
+              key={`${entry.comment_hash}-${idx}`}
+              className="voter-guide-entry"
+            >
+              <span className="voter-guide-weight">
+                {entry.choice ? `${sanitizeText(String(entry.choice))} · ` : ""}
+                {fmt(power)} voting power ({share.toFixed(1)}%)
+              </span>
+              {entry.rationale && (
+                <span className="voter-guide-rationale">
+                  {sanitizeText(entry.rationale)}
+                </span>
+              )}
+              {entry.comment_hash && (
+                <span className="voter-guide-hash">
+                  #{sanitizeText(entry.comment_hash)}
+                </span>
+              )}
+            </li>
+          );
+        })}
+      </ul>
+    </section>
+  );
+}
+
 interface ProposalCardProps {
   proposal: RawProposal;
   voted: VoteChoice | undefined;
   selectedChoice: VoteChoice | undefined;
   onVote: (choice: VoteChoice) => void;
   submitting: boolean;
+  delegatedTo: string | null;
 }
 
-function ProposalCard({ proposal, voted, selectedChoice, onVote, submitting }: ProposalCardProps) {
+function ProposalCard({
+  proposal,
+  voted,
+  selectedChoice,
+  onVote,
+  submitting,
+  delegatedTo,
+}: ProposalCardProps) {
   // Always derive remaining time from the proposal's on-chain end_time so the
   // countdown stays accurate across reloads and never drifts from a local
   // start timestamp.
   const secs = secondsUntil(proposal.end_time);
   const expired = secs <= 0;
   const endingSoon = !expired && secs < 3600;
+  const isDelegated = delegatedTo !== null;
 
   // Throttled screen-reader announcement: only changes at minute boundaries
   // and key thresholds (1 day / 1 hour / 1 minute / expiry).
@@ -265,6 +461,8 @@ function ProposalCard({ proposal, voted, selectedChoice, onVote, submitting }: P
         quorum={proposal.quorum}
       />
 
+      <VoterGuide guide={guide} loading={guideLoading} />
+
       <div className="card-footer">
         <span
           className={`countdown${endingSoon ? " ending-soon" : ""}${expired ? " countdown--closed" : ""}`}
@@ -307,6 +505,14 @@ function ProposalCard({ proposal, voted, selectedChoice, onVote, submitting }: P
         <p className="already-voted" aria-live="polite">
           You voted <strong>{voted}</strong> on this proposal.
         </p>
+      ) : isDelegated ? (
+        <p className="delegated-blocked" role="status" aria-live="polite">
+          You have delegated your voting power to{" "}
+          <strong>
+            {delegatedTo!.slice(0, 6)}…{delegatedTo!.slice(-4)}
+          </strong>
+          . Undelegate to vote directly on this proposal.
+        </p>
       ) : (
         <div
           className="vote-actions"
@@ -348,10 +554,20 @@ export default function VotingPanel() {
   // Track which proposals the user has already voted on this session.
   const [voted, setVoted] = useState<VotedSet>({});
 
+  // Voter's guide (aggregated rationale) per proposal, keyed by proposal id.
+  const [guides, setGuides] = useState<Record<number, VoterGuideSummary>>({});
+  const [guidesLoading, setGuidesLoading] = useState<Record<number, boolean>>({});
+
   // Confirmation dialog state
   const [pendingProposal, setPendingProposal] = useState<RawProposal | null>(null);
   const [pendingChoice, setPendingChoice] = useState<VoteChoice | null>(null);
   const [submitting, setSubmitting] = useState(false);
+
+  // Delegation state: the address this voter has delegated to, if any.
+  const [delegatedTo, setDelegatedTo] = useState<string | null>(null);
+  const [delegateInput, setDelegateInput] = useState("");
+  const [delegating, setDelegating] = useState(false);
+  const [delegationError, setDelegationError] = useState<string | null>(null);
 
   // Countdown tick ref
   const tickRef = useRef<ReturnType<typeof setInterval> | null>(null);
@@ -385,6 +601,36 @@ export default function VotingPanel() {
     if (connected) fetchProposals();
   }, [connected, fetchProposals]);
 
+  // ── Fetch voter's guide for a proposal ────────────────────────────────────
+
+  const fetchVoterGuide = useCallback(async (proposalId: number) => {
+    setGuidesLoading((prev) => ({ ...prev, [proposalId]: true }));
+    try {
+      const res = await fetch(`/api/proposals/${proposalId}/voter-guide`, {
+        headers: { Accept: "application/json" },
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}: ${res.statusText}`);
+      const data = await res.json();
+      setGuides((prev) => ({
+        ...prev,
+        [proposalId]: normaliseVoterGuide(proposalId, data),
+      }));
+    } catch (err: unknown) {
+      // Guide is supplementary; keep any previously loaded summary on failure.
+      console.error("[VotingPanel] voter guide fetch error:", err);
+    } finally {
+      setGuidesLoading((prev) => ({ ...prev, [proposalId]: false }));
+    }
+  }, []);
+
+  // Load guides whenever the active proposal list changes.
+  useEffect(() => {
+    if (!connected) return;
+    proposals.forEach((p) => {
+      void fetchVoterGuide(p.id);
+    });
+  }, [connected, proposals, fetchVoterGuide]);
+
   // ── Countdown ticks ───────────────────────────────────────────────────────
 
   useEffect(() => {
@@ -401,12 +647,22 @@ export default function VotingPanel() {
   // ── Vote flow ─────────────────────────────────────────────────────────────
 
   function openConfirmation(proposal: RawProposal, choice: VoteChoice) {
+    if (delegatedTo) {
+      // Delegated voters cannot vote directly; the UI already blocks this,
+      // but guard here as well so no vote transaction can be submitted.
+      return;
+    }
     setPendingProposal(proposal);
     setPendingChoice(choice);
   }
 
   async function confirmVote() {
     if (!pendingProposal || !pendingChoice || !network) return;
+    if (delegatedTo) {
+      setPendingProposal(null);
+      setPendingChoice(null);
+      return;
+    }
     setSubmitting(true);
     setPendingProposal(null);
     setPendingChoice(null);
@@ -418,12 +674,56 @@ export default function VotingPanel() {
       );
       setVoted((prev) => ({ ...prev, [pendingProposal.id]: pendingChoice }));
       submit(hash);
+      // Refresh the voter's guide so newly cast rationale is reflected.
+      void fetchVoterGuide(pendingProposal.id);
     } catch (err: unknown) {
       // Surface signing errors through the transaction toast
       submit("error");
       console.error("[VotingPanel] castVote error:", err);
     } finally {
       setSubmitting(false);
+    }
+  }
+
+  // ── Delegation flow ───────────────────────────────────────────────────────
+
+  async function handleDelegate() {
+    const delegatee = delegateInput.trim();
+    if (!delegatee || !network) return;
+    setDelegationError(null);
+    setDelegating(true);
+    try {
+      const hash = await setDelegationViaFreighter(delegatee, network);
+      setDelegatedTo(delegatee);
+      setDelegateInput("");
+      submit(hash);
+    } catch (err: unknown) {
+      setDelegationError(
+        (err as { message?: string })?.message ?? "Failed to delegate voting power."
+      );
+      submit("error");
+      console.error("[VotingPanel] setDelegation error:", err);
+    } finally {
+      setDelegating(false);
+    }
+  }
+
+  async function handleUndelegate() {
+    if (!network) return;
+    setDelegationError(null);
+    setDelegating(true);
+    try {
+      const hash = await undelegateViaFreighter(network);
+      setDelegatedTo(null);
+      submit(hash);
+    } catch (err: unknown) {
+      setDelegationError(
+        (err as { message?: string })?.message ?? "Failed to undelegate voting power."
+      );
+      submit("error");
+      console.error("[VotingPanel] undelegate error:", err);
+    } finally {
+      setDelegating(false);
     }
   }
 
@@ -472,6 +772,60 @@ export default function VotingPanel() {
         </div>
       )}
 
+      {/* Delegation panel */}
+      {connected && (
+        <div className="delegation-panel" aria-label="Vote delegation">
+          <h3>Vote Delegation</h3>
+          {delegatedTo ? (
+            <div className="delegation-status" role="status" aria-live="polite">
+              <p>
+                Delegated: your voting power is delegated to{" "}
+                <strong>
+                  {delegatedTo.slice(0, 6)}…{delegatedTo.slice(-4)}
+                </strong>
+                . You cannot vote directly until you undelegate.
+              </p>
+              <button
+                type="button"
+                className="btn-secondary"
+                onClick={handleUndelegate}
+                disabled={delegating}
+                aria-label="Undelegate voting power"
+              >
+                {delegating ? "Undelegating…" : "Undelegate"}
+              </button>
+            </div>
+          ) : (
+            <div className="delegation-form">
+              <label htmlFor="delegate-address">Delegate to address</label>
+              <input
+                id="delegate-address"
+                type="text"
+                value={delegateInput}
+                onChange={(e) => setDelegateInput(e.target.value)}
+                placeholder="G…"
+                disabled={delegating}
+                aria-label="Delegatee address"
+              />
+              <button
+                type="button"
+                className="btn-primary"
+                onClick={handleDelegate}
+                disabled={delegating || delegateInput.trim().length === 0}
+                aria-label="Delegate voting power"
+              >
+                {delegating ? "Delegating…" : "Delegate"}
+              </button>
+            </div>
+          )}
+          {delegationError && (
+            <p role="alert" className="delegation-error">
+              {delegationError}
+            </p>
+          )}
+        </div>
+      )}
+
       {/* No active proposals */}
       {connected && !loading && !fetchError && proposals.length === 0 && (
         <p role="status">No active proposals found.</p>
@@ -493,6 +847,7 @@ export default function VotingPanel() {
                     openConfirmation(p, choice);
                   }}
                   submitting={submitting}
+                  delegatedTo={delegatedTo}
                 />
               </li>
             );
