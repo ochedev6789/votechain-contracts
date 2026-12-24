@@ -23,12 +23,16 @@
 //! risk of collision with existing keys.
 //!
 //! Storage tiers in use:
-//! - **Instance** – singleton config values (`Admin`, `TotalSupply`, `Version`).
-//!   Shares the contract instance TTL; cheap to access.
-//! - **Persistent** – per-address data (`Balance`).
+//! - **Instance** – singleton config values (`Admin`, `PendingAdmin`,
+//!   `AdminTransferExpiry`, `TotalSupply`, `Version`). Shares the contract
+//!   instance TTL; cheap to access.
+//! - **Persistent** – per-address data (`Balance`, `StakeRecord`).
 //!   Survives ledger expiry; must be bumped explicitly for long-lived entries.
 //! - **Temporary** – short-lived allowances (`Allowance`).
 //!   Automatically expires; no manual TTL management required.
+//!
+//! See `docs/storage.md` for the full per-key reference (tier, payload type,
+//! TTL behaviour and the functions that read/write each key).
 
 use crate::staking::StakeRecord;
 use crate::types::{Allowance, ContractError, TokenDataKey};
@@ -49,15 +53,19 @@ const BALANCE_TTL_EXTEND_TO: u32 = 3_110_400;
 //                     loaded in one host-function call. Used for configuration
 //                     that is set once and read on almost every invocation.
 //
-//   TokenDataKey::Admin       – admin address (set at init, read on mint/burn)
-//   TokenDataKey::TotalSupply – total tokens in circulation (read on every mint/burn)
-//   TokenDataKey::Version     – semver tuple (major, minor, patch)
+//   TokenDataKey::Admin               – admin address (set at init, read on mint/burn)
+//   TokenDataKey::PendingAdmin        – nominated next admin (two-step rotation)
+//   TokenDataKey::AdminTransferExpiry – ledger timestamp after which the
+//                                       pending admin nomination lapses
+//   TokenDataKey::TotalSupply         – total tokens in circulation (read on every mint/burn)
+//   TokenDataKey::Version             – semver tuple (major, minor, patch)
 //
 // PERSISTENT storage – per-key TTL, survives ledger expiry independently.
 //                      Used for data keyed by a variable (owner address, etc.)
 //                      that must survive indefinitely.
 //
-//   TokenDataKey::Balance(owner) – token balance per address
+//   TokenDataKey::Balance(owner)     – token balance per address
+//   TokenDataKey::StakeRecord(staker) – active stake record per staker
 //
 // TEMPORARY storage  – expires at the end of the ledger entry's TTL without
 //                      renewal. Suitable for short-lived approvals that do not
@@ -152,11 +160,15 @@ pub fn set_admin(env: &Env, admin: &Address) {
 }
 
 /// Stores the pending admin address nominated for a two-step rotation.
+///
+/// Tier: instance. Key: `TokenDataKey::PendingAdmin`. Payload: `Address`.
 pub fn set_pending_admin(env: &Env, addr: &Address) {
     env.storage().instance().set(&TokenDataKey::PendingAdmin, addr);
 }
 
 /// Returns the pending admin address, if a nomination is outstanding.
+///
+/// Tier: instance. Key: `TokenDataKey::PendingAdmin`. Payload: `Address`.
 pub fn get_pending_admin(env: &Env) -> Option<Address> {
     env.storage()
         .instance()
@@ -164,6 +176,9 @@ pub fn get_pending_admin(env: &Env) -> Option<Address> {
 }
 
 /// Clears the pending admin nomination and its acceptance expiry.
+///
+/// Removes both `TokenDataKey::PendingAdmin` and
+/// `TokenDataKey::AdminTransferExpiry` from instance storage.
 pub fn clear_pending_admin(env: &Env) {
     env.storage().instance().remove(&TokenDataKey::PendingAdmin);
     env.storage()
@@ -172,6 +187,8 @@ pub fn clear_pending_admin(env: &Env) {
 }
 
 /// Stores the expiry timestamp for the pending admin nomination.
+///
+/// Tier: instance. Key: `TokenDataKey::AdminTransferExpiry`. Payload: `u64`.
 pub fn set_admin_transfer_expiry(env: &Env, ts: u64) {
     env.storage()
         .instance()
@@ -179,6 +196,9 @@ pub fn set_admin_transfer_expiry(env: &Env, ts: u64) {
 }
 
 /// Returns the expiry timestamp for the pending admin nomination.
+///
+/// Tier: instance. Key: `TokenDataKey::AdminTransferExpiry`. Payload: `u64`.
+/// Defaults to `0` when no nomination is outstanding.
 pub fn get_admin_transfer_expiry(env: &Env) -> u64 {
     env.storage()
         .instance()
@@ -203,8 +223,9 @@ pub fn get_version(env: &Env) -> (u32, u32, u32) {
 
 /// SEC-013: Returns the active [`StakeRecord`] for `staker`, if any.
 ///
-/// The entry lives in persistent storage and its TTL is bumped on every read
-/// so that long-lived locks do not expire while still active.
+/// Tier: persistent. Key: `TokenDataKey::StakeRecord(staker)`.
+/// Payload: [`StakeRecord`]. The entry's TTL is bumped on every read so that
+/// long-lived locks do not expire while still active.
 pub fn get_stake_record(env: &Env, staker: &Address) -> Option<StakeRecord> {
     let key = TokenDataKey::StakeRecord(staker.clone());
     let record = env.storage().persistent().get(&key);
@@ -219,6 +240,9 @@ pub fn get_stake_record(env: &Env, staker: &Address) -> Option<StakeRecord> {
 }
 
 /// SEC-013: Writes (or overwrites) the [`StakeRecord`] for `staker`.
+///
+/// Tier: persistent. Key: `TokenDataKey::StakeRecord(staker)`.
+/// Payload: [`StakeRecord`]. The entry's TTL is bumped on every write.
 pub fn set_stake_record(env: &Env, staker: &Address, record: &StakeRecord) {
     let key = TokenDataKey::StakeRecord(staker.clone());
     env.storage().persistent().set(&key, record);
@@ -230,6 +254,8 @@ pub fn set_stake_record(env: &Env, staker: &Address, record: &StakeRecord) {
 }
 
 /// SEC-013: Deletes the [`StakeRecord`] for `staker` (called on full unstake).
+///
+/// Tier: persistent. Key: `TokenDataKey::StakeRecord(staker)`.
 pub fn remove_stake_record(env: &Env, staker: &Address) {
     env.storage()
         .persistent()
