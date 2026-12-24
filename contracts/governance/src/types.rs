@@ -536,6 +536,19 @@ pub enum DataKey {
     /// Set during `initialize`; enforced by `update_quorum`.
     MinQuorumBps,
 
+    /// Last consumed relay nonce for a voter (persistent storage).
+    /// Key space: one entry per unique voter address. Used to prevent replay
+    /// of signed relayed votes.
+    RelayNonce(Address),
+
+    /// FIFO queue of pending parameter changes awaiting application (instance storage).
+    /// Key space: singleton — only one `ParamChangeQueue` entry exists.
+    ParamChangeQueue,
+
+    /// Index of the pending queued parameter change for a given config key (instance storage).
+    /// Key space: one entry per unique `ConfigKey`. Used for conflict detection.
+    PendingParamChange(ConfigKey),
+
     /// The set of addresses that make up the multisig admin group (instance storage).
     /// Key space: singleton — only one `MultisigAdmins` entry exists.
     MultisigAdmins,
